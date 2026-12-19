@@ -93,6 +93,7 @@ class Assist {
     double travel_error_=0., trim_=0.;
     int mode_ = -1;
     int tick_ = 0, cooldown_ = 0, stopping_ = 0, release_ = 0;
+    int release_length_ = 10;
     double heading_ = 0, gyro_ = 0, speed_ = 0.;
     double last_q_[12]{};
     double hub_y_[4]{};
@@ -246,17 +247,33 @@ public:
         if (run_count < 150) { reset(); return; }
         if (!flat(o)) { reset(); cooldown_ = 40; return; }
         if (cooldown_ > 0) { --cooldown_; return; }
+        for (int i=0; i<3; ++i) {
+            if (!std::isfinite(u[i])) { reset(); return; }
+        }
         const int requested = select(u);
+        const bool straight = u[0] > .074 && u[0] <= .6 &&
+                              std::abs(u[1]) < .001 && std::abs(u[2]) < .001;
         if (requested == -2 && mode_ >= 0) {
             std::copy_n(o+41,16,exit_.begin());
+            // When going straight after side stepping, bring wheel speeds
+            // back to the SDK first. The unloaded pair can then settle as
+            // the leg targets blend out over the rest of the transition.
+            release_length_ = mode_ == 1 && straight ? 26 : 10;
+            release_ = release_length_;
             mode_ = -1;
-            release_ = 10;
         }
         if (release_ > 0) {
-            const double a = ease((11.-release_)/10.);
+            // A changed command, in particular a stop, cancels the longer
+            // blend. The SDK has already produced this tick's action.
+            if (release_length_ > 10 && !straight) { reset(); return; }
+            const double phase = (release_length_ + 1. - release_) / release_length_;
             --release_;
-            for (int i=0; i<16; ++i)
+            const double legs = ease(phase);
+            const double wheels = release_length_ > 10 ? ease(phase/.45) : legs;
+            for (int i=0; i<16; ++i) {
+                const double a = i < 12 ? legs : wheels;
                 action[i] = static_cast<float>((1.-a)*exit_[i]+a*action[i]);
+            }
             return;
         }
         if (requested >= 0) {

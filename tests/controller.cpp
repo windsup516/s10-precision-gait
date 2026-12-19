@@ -55,6 +55,31 @@ int main() {
     f.obs[1]=.5f;
     assert(f.step(.05,0.,0.)==-1);
     assert(f.current==f.stock);
+    // A longer release only applies from lateral control to straight
+    // travel. The policy order places all four wheels after the 12 joints.
+    Fixture handoff;
+    handoff.tick = 200;
+    for (int i=0; i<200; ++i) assert(handoff.step(0,.05,0)==1);
+    for (int i=0; i<12; ++i) assert(handoff.step(.35,0,0)==-1);
+    assert(handoff.current != handoff.stock);
+    for (int i=12; i<16; ++i) assert(handoff.current[i]==handoff.stock[i]);
+    for (int i=12; i<26; ++i) assert(handoff.step(.35,0,0)==-1);
+    assert(handoff.current==handoff.stock);
+    for (int i=0; i<2; ++i) {
+        assert(handoff.step(0,.05,0)==1);
+        assert(handoff.step(.35,0,0)==-1);
+        assert(handoff.step(i==0 ? 0.f : -.4f,0,0)==-1);
+        assert(handoff.current==handoff.stock);
+    }
+    assert(handoff.step(0,.05,0)==1);
+    assert(handoff.step(std::numeric_limits<float>::infinity(),0,0)==-1);
+    assert(handoff.current==handoff.stock);
+
+    SideTravel odo;
+    assert(odo.increment(handoff.obs)==0.);
+    assert(odo.increment(handoff.obs)==0.);
+    handoff.obs[9]=.15f;
+    assert(std::abs(odo.increment(handoff.obs))<=.006);
     std::cout<<"Warm-up, neutral, reverse, mixed, x, y, yaw, restart, release, attitude, "
                 "sensor and cooldown checks passed\n";
 }
