@@ -34,11 +34,68 @@ inline Angles inverse(double y, double z, double sy, double sx) noexcept {
     return {a, -.5*c, c};
 }
 
+// Lateral dead reckoning from encoder motion, gravity and gyro only.
+// Each sample compares the same wheel at two consecutive policy ticks.
+// Wheels can roll in x. Use only the transverse constraint at contact.
+class SideTravel {
+    struct Hub { double x, transverse, gap; };
+    std::array<Hub,4> last_{};
+    double prev_gyro_ = 0.;
+    bool ready_ = false;
+public:
+    double increment(const float* o) noexcept {
+        std::array<Hub,4> h{};
+        const double scale = 1./std::max(.5, std::hypot(double(o[4]),double(o[5])));
+        const double cr = -o[5]*scale, sr = -o[4]*scale;
+        // Height along world up, in a frame with the body at its origin.
+        // Only pairwise height differences matter on level ground.
+        double low=1.;
+        for(int leg=0;leg<4;++leg) {
+            const double sy = leg%2==0 ? 1. : -1.;
+            const double sx = leg<2 ? 1. : -1.;
+            const auto* q = o+9+3*leg;
+            const double a=q[0]+.05*sy, b=q[1]-.35*sx, c=q[2]+.65*sx;
+            const double sa=std::sin(a), ca=std::cos(a);
+            const double row=-link*(std::cos(b)+std::cos(b+c));
+            const double x=hip_x*sx+link*(std::sin(b)+std::sin(b+c));
+            const double y=sy*(hip_y+side*ca)+row*sa;
+            const double z=row*ca-sy*side*sa;
+            const double tilt=sr*ca-cr*sa;
+            const double ground=-o[3]*x-o[4]*y-o[5]*z
+                -wheel*(cr*ca+sr*sa)-.0185*std::abs(tilt);
+            h[leg]={x, cr*y-sr*z+camber_arm*tilt, ground};
+            low=std::min(low,ground);
+        }
+        const double omega=o[2]*4.;
+        double sum=0., weights=0.;
+        for(int leg=0;leg<4;++leg) {
+            auto& cur=h[leg];
+            const auto& old=last_[leg];
+            cur.gap-=low;
+            // Downweight a hub that was airborne at either end of the
+            // interval. The gyro term subtracts the twist of the body.
+            const double weight=std::exp(-.5*(cur.gap+old.gap)/contact_band);
+            const double turning=.25*dt*(omega+prev_gyro_)*(cur.x+old.x);
+            sum+=weight*(old.transverse-cur.transverse-turning);
+            weights+=weight;
+        }
+        prev_gyro_=omega;
+        last_=h;
+        const bool was_ready=ready_;
+        ready_=true;
+        if (!was_ready || weights<1e-6) return 0.;
+        return bound(sum/weights,.006);
+    }
+};
+
 class Assist {
+    SideTravel local_;
+    double travel_error_=0., trim_=0.;
     int mode_ = -1;
     int tick_ = 0, cooldown_ = 0, stopping_ = 0, release_ = 0;
     double heading_ = 0, gyro_ = 0, speed_ = 0.;
     double last_q_[12]{};
+    double hub_y_[4]{};
     Action initial_{}, exit_{};
 
     // -2 is outside the low-speed envelope. -1 is neutral.
@@ -66,17 +123,34 @@ class Assist {
         speed_ = velocity;
         tick_ = 0;
         heading_ = gyro_ = 0;
+        local_ = SideTravel{};
+        travel_error_ = trim_ = 0.;
         stopping_ = 0;
         std::copy_n(o+41, 16, initial_.begin());
+        // Capture the four hub offsets from joint encoders. A planted wheel
+        // must not be pulled sideways while the other diagonal takes weight.
+        if (axis != 1) return;
+        for (int leg=0; leg<4; ++leg) {
+            const auto* a = o+9+3*leg;
+            const double sy = leg%2 == 0 ? 1. : -1.;
+            const double sx = leg<2 ? 1. : -1.;
+            const double roll = a[0]+sy*.05;
+            const double hip = a[1]-sx*.35;
+            const double knee = a[2]+sx*.65;
+            hub_y_[leg] = sy*(hip_y + side*std::cos(roll))
+                - link*(std::cos(hip)+std::cos(hip+knee))*std::sin(roll);
+        }
     }
     void generate(const float* o, Action& out) noexcept {
         const auto& t = tunes[mode_];
         ++tick_;
         const double time = tick_*dt;
-        const double phase_time = time - t.settle*t.blend;
+        const bool staged = mode_ == 1;
+        const double phase_time = time-t.settle*(staged ? 1. : t.blend);
+        const double handoff = staged ? ease((time - .35*t.settle) / (.65*t.settle)) : 1.;
         const double entry = ease(time/t.settle);
         const double halt = 1. - ease(stopping_*dt/.38);
-        const double activity = mode_ == 0 ? 0. : ease(phase_time/t.ramp)*halt;
+        const double activity = mode_ == 0 ? 0. : (staged ? 1. : ease(phase_time/t.ramp))*halt;
         const double vx = (mode_ == 0 ? speed_ : 0.)*halt;
         const double vy = mode_ == 1 ? speed_ : 0.;
         const double wz = (mode_ == 2 ? speed_ : 0.)*halt;
@@ -84,11 +158,21 @@ class Assist {
         heading_ = bound(heading_ + dt*(wz-omega), .20);
         gyro_ += .32*(omega-gyro_);
         const double yaw = wz*t.wscale + bound(t.kp*heading_ + t.kd*(wz-gyro_), .14);
-        const double lateral = vy*t.yscale + (mode_ == 0 ? 0. : t.ybias);
+        // In the lateral mode only, trim stride speed by at most 12 mm/s.
+        // Leaky integration limits drift, including error due to wheel slip.
+        if (staged && !stopping_) {
+            const double delta=local_.increment(o);
+            const double desired=tick_==1 ? 0. : dt*vy;
+            travel_error_=bound(travel_error_*(1.-dt*distance_leak)+desired-delta,.045);
+            trim_+=trim_alpha*(bound(distance_gain*travel_error_,.012)-trim_);
+        }
+        const double lateral = vy*t.yscale + (mode_ == 2 ? t.ybias : 0.) + trim_;
         const double track = bound(t.tracking*heading_ + t.rate*(wz-gyro_), .065)*halt;
 
         // Diagonal pairs share the vertical load. Transfer it in double stance.
-        const double phi = cycle(phase_time/t.T + t.initial);
+        const bool swap = t.initial > .5;
+        const double phi = cycle(staged ? std::max(0.,phase_time)/t.T + (swap ? .5 : 0.)
+                                        : phase_time/t.T + t.initial);
         const double f = cycle(phi + t.lead);
         const double mix = f < .5 ? ease((f-t.swing)/(.5-t.swing))
                                   : 1.-ease((f-.5-t.swing)/(.5-t.swing));
@@ -108,13 +192,24 @@ class Assist {
             const int k = (leg == 0 || leg == 3) ? 0 : 1;
             const double support = t.shape*(k == 0 ? mix : 1.-mix)
                 + (1.-t.shape)*contact[k]/(contact[0]+contact[1]);
-            const double force = half_weight*(.5 + (support-.5)*activity);
+            const double force = half_weight*(.5 + (support-.5)*activity*handoff);
             const double x = sx*hip_x;
             double y = sy*(hip_y+side+t.width)+t.shift;
             const double z = -t.height + t.lift*lift[k]*activity
                 + (t.roll*o[4]+t.dg*o[0]*4.)*y + (t.pitch*o[3]+t.dp*o[1]*4.)*x;
             y += (lateral + yaw*x)*t.T*stride[k]*activity - x*track
                 + t.diagonal*(support-.5)*sy*activity + t.rmix*o[4];
+            if (staged && phase_time < 1.5*t.T + t.swing*t.T) {
+                const double delay = ((k==0) != swap ? 0. : .5*t.T);
+                const double moved = ease((phase_time-delay)/ (t.swing*t.T));
+                const double next = ease((phase_time-delay-t.T)/ (t.swing*t.T));
+                const double width_now = moved*t.ybias + next*(1.-t.ybias);
+                // Start the body moving while stance feet hold the initial
+                // support line. Narrow the stance one airborne pair at a time.
+                const double planted = hub_y_[leg] - vy*(std::max(0.,phase_time)*t.ramp + t.blend*t.settle*entry)*halt - x*track;
+                y += (1.-width_now)*(hub_y_[leg] - sy*(hip_y+side+t.width) - t.shift*t.wscale)*halt;
+                if (moved < 1.) y = planted + (y-planted)*moved;
+            }
             const auto q = inverse(y - sy*hip_y, z, sy, sx);
             const double joint[3]{q.a,q.b,q.c};
             const double home[3]{.05*sy,-.35*sx,.65*sx};
@@ -134,7 +229,7 @@ class Assist {
                 const double angle = joint[j] + (tau + 2.*t.dx*dq)/80.;
                 out[index] = static_cast<float>((angle-home[j])/(j==0 ? .125 : .25));
             }
-            const double drive = vx*t.xscale + t.forward*halt
+            const double drive = vx*t.xscale + t.forward*halt*handoff
                 - (yaw*t.krot+t.wd*bound(wz-gyro_,.35)+t.dyaw*heading_)*y*halt;
             out[12+leg] = static_cast<float>(-drive/(5.*wheel) - t.spin*bound(hub_rate,2.)/5.);
         }
