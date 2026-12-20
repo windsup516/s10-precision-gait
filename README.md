@@ -1,6 +1,6 @@
 # 山猫 S10 低速轮腿协调
 
-[云深处开源悬赏 1](https://developer.deeprobotics.cn/community/t/1-20-000-s10/336) 的仿真协测申请。基于 [DeepRoboticsLab/sdk_deploy 固定版本](https://github.com/DeepRoboticsLab/sdk_deploy/tree/aebe93a7db39ecfec01af40ba269b8456b733d94)，在原厂 C++ 策略运行器内增加可选的平地低速控制。实现、测试和文档由 OpenAI Codex 辅助完成。已跑 MuJoCo 离线闭环，尚未做实机或 ROS 2 整机验收。
+[云深处开源悬赏 1](https://developer.deeprobotics.cn/community/t/1-20-000-s10/336) 的仿真协测申请。基于 [DeepRoboticsLab/sdk_deploy 固定版本](https://github.com/DeepRoboticsLab/sdk_deploy/tree/aebe93a7db39ecfec01af40ba269b8456b733d94)，在原厂 C++ 策略运行器内增加可选的平地低速控制。实现、测试和文档由 OpenAI Codex 辅助完成。已完成 MuJoCo 离线闭环和原生 ARM64 环境的 ROS 2 接口回环。整机状态切换和实物验收仍待复核。
 
 [30 秒同机位回放](results/paired.mp4) · [完整测试说明](REPORT.md) · [低速数据](results/paired.csv) · [启停和切换](results/transitions.csv) · [台阶](results/curbs.csv) · [官方赛道入口](results/track.csv)
 
@@ -9,6 +9,11 @@
 ## 本次复测
 
 请使用同一提交内的控制器、数据和回放。此前中间提交 `73d17ce` 的结果目录沿用了[初版数据](https://github.com/windsup516/s10-precision-gait/tree/3f10372bef3a457957d74cae9decdbdce9af5694/results)，本次已重新生成并核对。快速复算可在安装依赖、激活环境后执行 `sh tools/quickcheck.sh`。
+
+## 补充验证
+
+- [ROS 2 接口回环](tests/ros/README.md) · [逐组数值](tests/ros/results.csv) · [原始日志](https://github.com/windsup516/sdk_deploy/actions/runs/50593304161)。在独立的 ARM64 容器里，原厂接口分别收到前进、横移和转向 0.05 时，策略选中了对应模式。静止、反向、双轴和超范围四组未接管。7 组末帧的 560 个输出字段中，最大绝对误差为 1.95 × 10⁻⁷。测试直接调用策略，未启动整机状态机。
+- [30 秒关节负载和六份原始轨迹](https://github.com/windsup516/s10-precision-gait/tree/c277a32dfceb4f59e4d028fee71f3beb0e42f326/loads)。转向时左前髋的峰值扭矩为 14.77 N·m。横移时右后膝和右前膝的扭矩均方根分别为原厂的 1.46 倍和 1.44 倍，实机协测时需重点关注这些关节的温度。
 
 ## 核心结果
 
