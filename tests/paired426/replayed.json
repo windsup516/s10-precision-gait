@@ -1,0 +1,14 @@
+{
+  "release": {
+    "cases": 426,
+    "exact_matches": 426,
+    "normalized_sha256": "782b30ea7bf42c7f7cb364d867986f3ea3cdbc11cb721b072dbd413618a689c3",
+    "trace_checks": 1278
+  },
+  "stock": {
+    "cases": 426,
+    "exact_matches": 426,
+    "normalized_sha256": "aab2798eb520a741e22b9872b9a273996fadd42914aabfd7def836b075f79f42",
+    "trace_checks": 1278
+  }
+}
